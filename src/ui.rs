@@ -7,9 +7,27 @@ use gpui::{
 use crate::LogEntry;
 
 struct LogView {
-    entries: Vec<SharedString>,
+    entries: Vec<LogEntryView>,
     scroll: ScrollHandle,
     drag: Option<(Pixels, Pixels)>,
+}
+
+struct LogEntryView {
+    summary: SharedString,
+    details: SharedString,
+    expanded: bool,
+}
+
+impl LogEntryView {
+    fn new(text: String) -> Self {
+        let text = text.trim_start_matches('\n');
+        let (summary, details) = text.split_once('\n').unwrap_or((text, ""));
+        Self {
+            summary: summary.to_owned().into(),
+            details: details.to_owned().into(),
+            expanded: false,
+        }
+    }
 }
 
 // Map the scroll offset to a thumb that stays usable even for very long logs.
@@ -32,7 +50,7 @@ impl LogView {
             while let Ok(entry) = receiver.recv().await {
                 if view
                     .update(cx, |view, cx| {
-                        view.entries.push(entry.text.into());
+                        view.entries.push(LogEntryView::new(entry.text));
                         cx.notify();
                     })
                     .is_err()
@@ -100,15 +118,34 @@ impl Render for LogView {
                     .p_4()
                     .flex()
                     .flex_col()
-                    .children(self.entries.iter().cloned().map(|text| {
-                        div()
+                    .children(self.entries.iter().enumerate().map(|(index, entry)| {
+                        let expanded = entry.expanded;
+                        let mut card = div()
                             .w_full()
                             .flex_none()
                             .mb_3()
                             .p_3()
                             .border_1()
                             .border_color(rgb(0xcccccc))
-                            .child(text)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(entry) = this.entries.get_mut(index) {
+                                                entry.expanded = !entry.expanded;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(if expanded { "- " } else { "+ " })
+                                    .child(entry.summary.clone()),
+                            );
+                        if expanded && !entry.details.is_empty() {
+                            card = card.child(div().mt_2().child(entry.details.clone()));
+                        }
+                        card
                     })),
             )
             .child(
