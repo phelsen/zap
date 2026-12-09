@@ -8,3 +8,4 @@ async-channel = "2.5"
 # Compile Metal shaders at runtime so macOS command-line tools are sufficient.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+unicode-segmentation = "1.14"

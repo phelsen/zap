@@ -746,6 +746,7 @@ dependencies = [
  "async-channel 2.5.0",
  "gpui",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

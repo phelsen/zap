@@ -1,6 +1,9 @@
 //! The catchzap window: the newest request on top, each one expandable into its headers and a
 //! JSON tree. The view is a flat list of fixed-height rows rendered through `uniform_list`, so
-//! only the visible rows are laid out, and large arrays, objects and strings are paged.
+//! only the visible rows are laid out, and large arrays, objects and strings are paged. A filter
+//! field in the toolbar hides the requests that do not contain its text.
+
+mod text_input;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -8,13 +11,17 @@ use std::time::SystemTime;
 
 use async_channel::Receiver;
 use gpui::{
-    AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, FontWeight,
-    MouseButton, Pixels, ScrollHandle, SharedString, Stateful, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, canvas, div, fill, point,
-    prelude::*, px, rgb, size, svg, uniform_list,
+    AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, ScrollHandle,
+    SharedString, Stateful, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size, svg,
+    uniform_list,
 };
 
 use crate::{Body, LogEntry};
+use text_input::TextInput;
+
+actions!(catchzap, [FocusFilter, ClearFilter]);
 
 const ROW_HEIGHT: Pixels = px(26.);
 const LIST_PADDING: Pixels = px(12.);
@@ -31,6 +38,8 @@ const UI_FONT: &str = ".SystemUIFont";
 
 const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+const SEARCH: &str = "icons/search.svg";
+const CLOSE: &str = "icons/close.svg";
 
 mod palette {
     pub const PAGE: u32 = 0xf3f4f6;
@@ -55,7 +64,7 @@ mod palette {
     pub const NULL: u32 = 0x8c959f;
 }
 
-/// Serves the chevron icons from the binary, so the app needs no asset directory.
+/// Serves the icons from the binary, so the app needs no asset directory.
 struct Assets;
 
 impl AssetSource for Assets {
@@ -66,6 +75,12 @@ impl AssetSource for Assets {
             }
             CHEVRON_DOWN => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+            }
+            SEARCH => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5" fill="none" stroke="#000" stroke-width="1.6"/><path d="M10.5 10.5 14 14" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"/></svg>"##
+            }
+            CLOSE => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"/></svg>"##
             }
             _ => return Ok(None),
         };
@@ -355,10 +370,15 @@ struct EntryView {
     body_is_text: bool,
     expanded: bool,
     headers_expanded: bool,
+    /// The console rendering of the request, lowercased: what the filter is matched against.
+    search_text: String,
+    /// Whether the entry matches the current filter.
+    visible: bool,
 }
 
 impl EntryView {
     fn new(entry: LogEntry) -> Self {
+        let search_text = entry.text.to_lowercase();
         let mut parts = entry.request_line.split_whitespace();
         let method = parts.next().unwrap_or("?").to_owned();
         let target = parts.next().unwrap_or("").to_owned();
@@ -408,7 +428,15 @@ impl EntryView {
             body_is_text,
             expanded: false,
             headers_expanded: false,
+            search_text,
+            visible: true,
         }
+    }
+
+    /// Whether the request line, peer, headers or body contain `filter`, which must already be
+    /// lowercase. An empty filter matches everything.
+    fn matches(&self, filter: &str) -> bool {
+        self.search_text.contains(filter)
     }
 }
 
@@ -431,10 +459,13 @@ enum RowKind {
     More(u32),
 }
 
-/// Flattens the expanded parts of all entries into rows, newest entry first.
+/// Flattens the expanded parts of the visible entries into rows, newest entry first.
 fn build_rows(entries: &[EntryView]) -> Vec<Row> {
     let mut rows = Vec::new();
     for (index, entry) in entries.iter().enumerate().rev() {
+        if !entry.visible {
+            continue;
+        }
         let entry_ix = index as u32;
         let row = |kind| Row { entry: entry_ix, depth: 0, kind };
         rows.push(row(RowKind::Summary));
@@ -484,12 +515,37 @@ fn push_children(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Ve
     }
 }
 
+/// Adds an entry in arrival order and returns the index of its row, or `None` when the filter
+/// hides it. A large body can finish processing after a later small one, so it may belong
+/// before the end.
+fn insert_entry(entries: &mut Vec<EntryView>, rows: &mut Vec<Row>, entry: EntryView) -> Option<usize> {
+    let at = entries.partition_point(|e| e.received <= entry.received);
+    let visible = entry.visible;
+    entries.insert(at, entry);
+    let summary = Row { entry: at as u32, depth: 0, kind: RowKind::Summary };
+    if at + 1 == entries.len() {
+        // The newest entry arrives collapsed and goes on top: at most one new row there.
+        visible.then(|| {
+            rows.insert(0, summary);
+            0
+        })
+    } else {
+        // Inserting shifts the indices of the later entries, so their rows are rebuilt.
+        *rows = build_rows(entries);
+        rows.iter().position(|row| *row == summary)
+    }
+}
+
 struct LogView {
     address: SharedString,
     entries: Vec<EntryView>,
     rows: Vec<Row>,
     scroll: UniformListScrollHandle,
     drag: Option<(Pixels, Pixels)>,
+    focus_handle: FocusHandle,
+    filter_input: Entity<TextInput>,
+    /// The filter text, lowercased; empty shows every request.
+    filter: String,
 }
 
 // Map the scroll offset to a thumb that stays usable even for very long logs.
@@ -506,7 +562,12 @@ fn thumb_geometry(height: Pixels, max_scroll: Pixels, offset: Pixels) -> Option<
 }
 
 impl LogView {
-    fn new(receiver: Receiver<LogEntry>, address: SharedString, cx: &mut Context<Self>) -> Self {
+    fn new(
+        receiver: Receiver<LogEntry>,
+        address: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Build each entry's tree on a background thread, then update the view on GPUI's main
         // thread. Awaiting each build in turn keeps the arrival order.
         cx.spawn(async move |view, cx| {
@@ -522,12 +583,26 @@ impl LogView {
         })
         .detach();
         cx.on_release(|_, cx| cx.quit()).detach();
+
+        let filter_input = cx.new(|cx| TextInput::new("Filter requests", cx));
+        cx.subscribe(&filter_input, |this, input, _: &text_input::Changed, cx| {
+            let text = input.read(cx).text().clone();
+            this.set_filter(&text, cx);
+        })
+        .detach();
+        // Focus the window itself, so its key bindings work before anything is clicked.
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
         Self {
             address,
             entries: Vec::new(),
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             drag: None,
+            focus_handle,
+            filter_input,
+            filter: String::new(),
         }
     }
 
@@ -535,32 +610,53 @@ impl LogView {
         self.scroll.0.borrow().base_handle.clone()
     }
 
-    fn push_entry(&mut self, entry: EntryView, cx: &mut Context<Self>) {
-        let row_ix = self.insert_entry(entry);
-        // At the top, stay there to show it; otherwise keep the rows being read in place.
-        let scroll = self.scroll_handle();
-        let mut offset = scroll.offset();
-        if offset.y < px(0.) && ROW_HEIGHT * row_ix < -offset.y {
-            offset.y -= ROW_HEIGHT;
-            scroll.set_offset(offset);
+    fn push_entry(&mut self, mut entry: EntryView, cx: &mut Context<Self>) {
+        entry.visible = entry.matches(&self.filter);
+        // A hidden entry adds no row, so the scroll position stays as it is.
+        if let Some(row_ix) = insert_entry(&mut self.entries, &mut self.rows, entry) {
+            // At the top, stay there to show it; otherwise keep the rows being read in place.
+            let scroll = self.scroll_handle();
+            let mut offset = scroll.offset();
+            if offset.y < px(0.) && ROW_HEIGHT * row_ix < -offset.y {
+                offset.y -= ROW_HEIGHT;
+                scroll.set_offset(offset);
+            }
         }
         cx.notify();
     }
 
-    /// Adds an entry in arrival order and returns the index of its row. A large body can finish
-    /// processing after a later small one, so it may belong before the end.
-    fn insert_entry(&mut self, entry: EntryView) -> usize {
-        let at = self.entries.partition_point(|e| e.received <= entry.received);
-        self.entries.insert(at, entry);
-        if at + 1 == self.entries.len() {
-            // The newest entry arrives collapsed and goes on top: exactly one new row there.
-            self.rows.insert(0, Row { entry: at as u32, depth: 0, kind: RowKind::Summary });
-            0
-        } else {
-            self.rows = build_rows(&self.entries);
-            let summary = Row { entry: at as u32, depth: 0, kind: RowKind::Summary };
-            self.rows.iter().position(|row| *row == summary).unwrap_or(0)
+    /// Shows only the entries that contain `text`, ignoring case, and scrolls to the top.
+    fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        let filter = text.to_lowercase();
+        // A change of case alone, or an IME re-marking the same text, changes nothing.
+        if filter == self.filter {
+            return;
         }
+        self.filter = filter;
+        for entry in &mut self.entries {
+            entry.visible = entry.matches(&self.filter);
+        }
+        self.rows = build_rows(&self.entries);
+        self.scroll_handle().set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.filter_input.focus_handle(cx));
+        self.filter_input.update(cx, |input, cx| input.select_all_text(cx));
+    }
+
+    /// Empties the filter; with the filter already empty, leaves the field.
+    fn clear_filter(&mut self, _: &ClearFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_input.read(cx).text().is_empty() {
+            window.focus(&self.focus_handle);
+        } else {
+            self.filter_input.update(cx, |input, cx| input.set_text("", cx));
+        }
+    }
+
+    fn visible_count(&self) -> usize {
+        self.entries.iter().filter(|entry| entry.visible).count()
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -610,9 +706,9 @@ impl LogView {
         }
     }
 
-    /// Opens or closes the request cards only; nested nodes keep their state.
+    /// Opens or closes the request cards the filter shows; nested nodes keep their state.
     fn set_all_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        for entry in &mut self.entries {
+        for entry in self.entries.iter_mut().filter(|entry| entry.visible) {
             entry.expanded = expanded;
         }
         self.rebuild(cx);
@@ -625,8 +721,18 @@ impl LogView {
         cx.notify();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = !self.entries.is_empty();
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let any_entries = !self.entries.is_empty();
+        let any_rows = !self.rows.is_empty();
+        let requests = if self.filter.is_empty() {
+            count(self.entries.len(), "request", "requests")
+        } else {
+            format!(
+                "{} of {}",
+                thousands(self.visible_count()),
+                count(self.entries.len(), "request", "requests")
+            )
+        };
         div()
             .flex_none()
             .h(px(44.))
@@ -643,7 +749,7 @@ impl LogView {
                     .font_weight(FontWeight::BOLD)
                     .child("catchzap"),
             )
-            .child(badge(count(self.entries.len(), "request", "requests")))
+            .child(badge(requests))
             .child(
                 div()
                     .flex_1()
@@ -653,18 +759,69 @@ impl LogView {
                     .text_color(rgb(palette::FAINT))
                     .child(self.address.clone()),
             )
+            .child(self.render_filter(window, cx))
             .child(
-                toolbar_button("expand-all", "Expand all", enabled)
+                toolbar_button("expand-all", "Expand all", any_rows)
                     .on_click(cx.listener(|this, _, _, cx| this.set_all_expanded(true, cx))),
             )
             .child(
-                toolbar_button("collapse-all", "Collapse all", enabled)
+                toolbar_button("collapse-all", "Collapse all", any_rows)
                     .on_click(cx.listener(|this, _, _, cx| this.set_all_expanded(false, cx))),
             )
             .child(
-                toolbar_button("clear", "Clear", enabled)
+                toolbar_button("clear", "Clear", any_entries)
                     .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             )
+    }
+
+    fn render_filter(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.filter_input.focus_handle(cx).is_focused(window);
+        let has_text = !self.filter_input.read(cx).text().is_empty();
+        div()
+            .flex_none()
+            .w(px(240.))
+            .h(px(26.))
+            .pl_2()
+            .pr_1()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if focused { palette::ACCENT } else { palette::BORDER }))
+            .bg(rgb(palette::PANEL))
+            .text_xs()
+            .child(
+                svg()
+                    .flex_none()
+                    .path(SEARCH)
+                    .size(px(12.))
+                    .text_color(rgb(palette::FAINT)),
+            )
+            .child(self.filter_input.clone())
+            .children(has_text.then(|| {
+                div()
+                    .id("clear-filter")
+                    .flex_none()
+                    .size(px(18.))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette::HOVER)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.filter_input.update(cx, |input, cx| input.set_text("", cx));
+                        // The click moved focus to the window: hand it back to the field.
+                        window.focus(&this.filter_input.focus_handle(cx));
+                    }))
+                    .child(
+                        svg()
+                            .path(CLOSE)
+                            .size(px(10.))
+                            .text_color(rgb(palette::MUTED)),
+                    )
+            }))
     }
 
     fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1081,29 +1238,16 @@ fn method_badge(method: &SharedString) -> Div {
 }
 
 impl Render for LogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll = self.scroll_handle();
         let body = if self.entries.is_empty() {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette::MUTED))
-                        .child("Waiting for zap() messages…"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette::FAINT))
-                        .child(self.address.clone()),
-                )
-                .into_any_element()
+            placeholder("Waiting for zap() messages…", self.address.clone())
+        } else if self.rows.is_empty() {
+            let text = self.filter_input.read(cx).text();
+            placeholder(
+                format!("No requests match “{text}”"),
+                "Press Esc to clear the filter",
+            )
         } else {
             uniform_list(
                 "rows",
@@ -1122,6 +1266,10 @@ impl Render for LogView {
 
         div()
             .id("log-window")
+            .key_context("LogView")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(Self::clear_filter))
             .size_full()
             .flex()
             .flex_col()
@@ -1156,7 +1304,7 @@ impl Render for LogView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.drag = None),
             )
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1164,7 +1312,7 @@ impl Render for LogView {
                     .flex()
                     .child(body)
                     // Without the list, the scroll handle is stale: show no scrollbar.
-                    .children((!self.entries.is_empty()).then(|| {
+                    .children((!self.rows.is_empty()).then(|| {
                         div()
                             .id("scrollbar")
                             .flex_none()
@@ -1226,8 +1374,37 @@ impl Render for LogView {
     }
 }
 
+/// The centred message shown instead of an empty list.
+fn placeholder(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(palette::MUTED))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette::FAINT))
+                .child(detail.into()),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn run(receiver: Receiver<LogEntry>, address: String) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
+        text_input::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-f", FocusFilter, None),
+            KeyBinding::new("escape", ClearFilter, None),
+        ]);
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
         cx.open_window(
             WindowOptions {
@@ -1238,7 +1415,7 @@ pub(crate) fn run(receiver: Receiver<LogEntry>, address: String) {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| LogView::new(receiver, address.into(), cx)),
+            move |window, cx| cx.new(|cx| LogView::new(receiver, address.into(), window, cx)),
         )
         .expect("could not open the catchzap window");
         cx.activate(true);
@@ -1289,26 +1466,76 @@ mod tests {
             let received = start + std::time::Duration::from_secs(secs);
             EntryView::new(LogEntry::new(received, "peer", "POST /", &[], body.as_bytes()))
         };
-        let mut view = LogView {
-            address: SharedString::default(),
-            entries: Vec::new(),
-            rows: Vec::new(),
-            scroll: UniformListScrollHandle::new(),
-            drag: None,
-        };
-        assert_eq!(view.insert_entry(at(1, "1")), 0);
-        view.entries[0].expanded = true;
-        view.rows = build_rows(&view.entries);
-        assert_eq!(view.insert_entry(at(3, "3")), 0);
+        let (mut entries, mut rows) = (Vec::new(), Vec::new());
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(1, "1")), Some(0));
+        entries[0].expanded = true;
+        rows = build_rows(&entries);
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(3, "3")), Some(0));
         // Sent before "3" but finished after it: listed below "3", above the expanded "1".
-        assert_eq!(view.insert_entry(at(2, "2")), 1);
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(2, "2")), Some(1));
 
-        assert_eq!(view.rows, build_rows(&view.entries));
-        let previews: Vec<&str> = view.entries.iter().map(|e| e.preview.as_ref()).collect();
+        assert_eq!(rows, build_rows(&entries));
+        let previews: Vec<&str> = entries.iter().map(|e| e.preview.as_ref()).collect();
         assert_eq!(previews, vec!["1", "2", "3"]);
-        assert_eq!(view.rows[0].entry, 2);
-        assert_eq!(view.rows[1].entry, 1);
-        assert_eq!(view.rows[2].entry, 0);
+        assert_eq!(rows[0].entry, 2);
+        assert_eq!(rows[1].entry, 1);
+        assert_eq!(rows[2].entry, 0);
+    }
+
+    #[test]
+    fn filter_matches_request_line_headers_and_body_ignoring_case() {
+        let entry = EntryView::new(LogEntry::new(
+            SystemTime::now(),
+            "peer",
+            "POST /zap HTTP/1.1",
+            &[("X-Trace".into(), "Abc123".into())],
+            br#"{"user":"Ada Lovelace"}"#,
+        ));
+        assert!(entry.matches(""));
+        assert!(entry.matches("/zap"));
+        assert!(entry.matches("abc123"));
+        assert!(entry.matches("ada lovelace"));
+        assert!(entry.matches("\"user\": \"ada"));
+        assert!(!entry.matches("grace"));
+    }
+
+    #[test]
+    fn hidden_entries_have_no_rows() {
+        let mut entries = vec![json_entry(r#"{"a":1}"#), json_entry(r#"{"b":2}"#), json_entry(r#"{"a":3}"#)];
+        for entry in &mut entries {
+            entry.visible = entry.matches("\"a\"");
+            entry.expanded = true;
+        }
+        let rows = build_rows(&entries);
+        let summaries: Vec<u32> = rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Summary)
+            .map(|row| row.entry)
+            .collect();
+        assert_eq!(summaries, vec![2, 0]);
+        assert!(rows.iter().all(|row| row.entry != 1));
+    }
+
+    #[test]
+    fn hidden_entries_are_stored_without_adding_rows() {
+        let start = SystemTime::now();
+        let at = |secs, body: &str, visible| {
+            let received = start + std::time::Duration::from_secs(secs);
+            let mut entry = EntryView::new(LogEntry::new(received, "peer", "POST /", &[], body.as_bytes()));
+            entry.visible = visible;
+            entry
+        };
+        let (mut entries, mut rows) = (Vec::new(), Vec::new());
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(1, "1", true)), Some(0));
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(4, "4", false)), None);
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(3, "3", true)), Some(0));
+        // Hidden and inserted before a visible entry: the rows still point at the right entries.
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(2, "2", false)), None);
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(rows, build_rows(&entries));
+        let shown: Vec<&str> = rows.iter().map(|row| entries[row.entry as usize].preview.as_ref()).collect();
+        assert_eq!(shown, vec!["3", "1"]);
     }
 
     #[test]
