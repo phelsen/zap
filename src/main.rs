@@ -27,7 +27,7 @@ fn main() {
     let (sender, receiver) = async_channel::unbounded();
     // GPUI must run on the main thread; accepting requests must not block it.
     thread::spawn(move || listen(listener, sender));
-    ui::run(receiver);
+    ui::run(receiver, format!("http://{address}"));
 }
 
 fn listen(listener: TcpListener, sender: async_channel::Sender<LogEntry>) {
@@ -47,6 +47,8 @@ fn listen(listener: TcpListener, sender: async_channel::Sender<LogEntry>) {
 }
 
 fn handle(mut stream: TcpStream, sender: &async_channel::Sender<LogEntry>) -> std::io::Result<()> {
+    // Stamp the arrival now: a large body takes longer to process than a later small one.
+    let received = SystemTime::now();
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -85,7 +87,7 @@ fn handle(mut stream: TcpStream, sender: &async_channel::Sender<LogEntry>) -> st
     // Answer first: zap() gives up after 200 ms.
     respond(&mut stream, "204 No Content")?;
 
-    let entry = LogEntry::new(&peer, request_line.trim_end(), &headers, &body);
+    let entry = LogEntry::new(received, &peer, request_line.trim_end(), &headers, &body);
     print!("{}", entry.text);
     // A closed window disconnects the receiver; the HTTP response is already sent.
     let _ = sender.try_send(entry);
@@ -97,30 +99,64 @@ fn respond(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
     stream.flush()
 }
 
-struct LogEntry {
-    text: String,
+pub(crate) struct LogEntry {
+    /// The console rendering of the request, printed to stdout.
+    pub(crate) text: String,
+    pub(crate) received: SystemTime,
+    pub(crate) time: String,
+    pub(crate) request_line: String,
+    pub(crate) peer: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Body,
+    pub(crate) body_len: usize,
+}
+
+pub(crate) enum Body {
+    Empty,
+    Json(serde_json::Value),
+    Text(String),
 }
 
 impl LogEntry {
-    fn new(peer: &str, request_line: &str, headers: &[(String, String)], body: &[u8]) -> Self {
-        let mut out = format!("\n=== [{}] {request_line} from {peer} ===\n", clock());
+    fn new(received: SystemTime, peer: &str, request_line: &str, headers: &[(String, String)], body: &[u8]) -> Self {
+        let time = clock(received);
+        let mut out = format!("\n=== [{time}] {request_line} from {peer} ===\n");
         for (name, value) in headers {
             out.push_str(&format!("{name}: {value}\n"));
         }
-        if !body.is_empty() {
+        let parsed = if body.is_empty() {
+            Body::Empty
+        } else {
             out.push('\n');
-            match serde_json::from_slice::<serde_json::Value>(body) {
-                Ok(json) => out.push_str(&serde_json::to_string_pretty(&json).unwrap_or_default()),
-                Err(_) => out.push_str(&String::from_utf8_lossy(body)),
-            }
+            let parsed = match serde_json::from_slice::<serde_json::Value>(body) {
+                Ok(json) => {
+                    out.push_str(&serde_json::to_string_pretty(&json).unwrap_or_default());
+                    Body::Json(json)
+                }
+                Err(_) => {
+                    let text = String::from_utf8_lossy(body).into_owned();
+                    out.push_str(&text);
+                    Body::Text(text)
+                }
+            };
             out.push('\n');
+            parsed
+        };
+        Self {
+            text: out,
+            received,
+            time,
+            request_line: request_line.to_owned(),
+            peer: peer.to_owned(),
+            headers: headers.to_vec(),
+            body: parsed,
+            body_len: body.len(),
         }
-        Self { text: out }
     }
 }
 
-fn clock() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+fn clock(time: SystemTime) -> String {
+    let secs = time.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
 }
 
@@ -130,7 +166,7 @@ mod tests {
 
     #[test]
     fn log_entry_formats_json_and_headers() {
-        let entry = LogEntry::new("peer", "POST / HTTP/1.1", &[("Content-Type".into(), "application/json".into())], br#"{"z":1,"a":2}"#);
+        let entry = LogEntry::new(SystemTime::now(), "peer", "POST / HTTP/1.1", &[("Content-Type".into(), "application/json".into())], br#"{"z":1,"a":2}"#);
         assert!(entry.text.contains("POST / HTTP/1.1 from peer"));
         assert!(entry.text.contains("Content-Type: application/json\n"));
         assert!(entry.text.contains("{\n  \"z\": 1,\n  \"a\": 2\n}"));
@@ -138,9 +174,9 @@ mod tests {
 
     #[test]
     fn log_entry_preserves_non_json_and_empty_bodies() {
-        let text = LogEntry::new("peer", "POST /", &[], b"plain \xff").text;
+        let text = LogEntry::new(SystemTime::now(), "peer", "POST /", &[], b"plain \xff").text;
         assert!(text.ends_with("\nplain \u{fffd}\n"));
-        let empty = LogEntry::new("peer", "POST /", &[], b"").text;
+        let empty = LogEntry::new(SystemTime::now(), "peer", "POST /", &[], b"").text;
         assert!(empty.ends_with("from peer ===\n"));
     }
 
