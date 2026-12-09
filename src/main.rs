@@ -7,6 +7,8 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod ui;
+
 const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 fn main() {
@@ -22,11 +24,19 @@ fn main() {
     };
     println!("catchzap listening on http://{address}");
 
+    let (sender, receiver) = async_channel::unbounded();
+    // GPUI must run on the main thread; accepting requests must not block it.
+    thread::spawn(move || listen(listener, sender));
+    ui::run(receiver);
+}
+
+fn listen(listener: TcpListener, sender: async_channel::Sender<LogEntry>) {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let sender = sender.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle(stream) {
+                    if let Err(err) = handle(stream, &sender) {
                         eprintln!("catchzap: connection error: {err}");
                     }
                 });
@@ -36,7 +46,7 @@ fn main() {
     }
 }
 
-fn handle(mut stream: TcpStream) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, sender: &async_channel::Sender<LogEntry>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -75,7 +85,10 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     // Answer first: zap() gives up after 200 ms.
     respond(&mut stream, "204 No Content")?;
 
-    log_request(&peer, request_line.trim_end(), &headers, &body);
+    let entry = LogEntry::new(&peer, request_line.trim_end(), &headers, &body);
+    print!("{}", entry.text);
+    // A closed window disconnects the receiver; the HTTP response is already sent.
+    let _ = sender.try_send(entry);
     Ok(())
 }
 
@@ -84,23 +97,67 @@ fn respond(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn log_request(peer: &str, request_line: &str, headers: &[(String, String)], body: &[u8]) {
-    let mut out = format!("\n=== [{}] {request_line} from {peer} ===\n", clock());
-    for (name, value) in headers {
-        out.push_str(&format!("{name}: {value}\n"));
-    }
-    if !body.is_empty() {
-        out.push('\n');
-        match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(json) => out.push_str(&serde_json::to_string_pretty(&json).unwrap_or_default()),
-            Err(_) => out.push_str(&String::from_utf8_lossy(body)),
+struct LogEntry {
+    text: String,
+}
+
+impl LogEntry {
+    fn new(peer: &str, request_line: &str, headers: &[(String, String)], body: &[u8]) -> Self {
+        let mut out = format!("\n=== [{}] {request_line} from {peer} ===\n", clock());
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\n"));
         }
-        out.push('\n');
+        if !body.is_empty() {
+            out.push('\n');
+            match serde_json::from_slice::<serde_json::Value>(body) {
+                Ok(json) => out.push_str(&serde_json::to_string_pretty(&json).unwrap_or_default()),
+                Err(_) => out.push_str(&String::from_utf8_lossy(body)),
+            }
+            out.push('\n');
+        }
+        Self { text: out }
     }
-    print!("{out}");
 }
 
 fn clock() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_entry_formats_json_and_headers() {
+        let entry = LogEntry::new("peer", "POST / HTTP/1.1", &[("Content-Type".into(), "application/json".into())], br#"{"z":1,"a":2}"#);
+        assert!(entry.text.contains("POST / HTTP/1.1 from peer"));
+        assert!(entry.text.contains("Content-Type: application/json\n"));
+        assert!(entry.text.contains("{\n  \"z\": 1,\n  \"a\": 2\n}"));
+    }
+
+    #[test]
+    fn log_entry_preserves_non_json_and_empty_bodies() {
+        let text = LogEntry::new("peer", "POST /", &[], b"plain \xff").text;
+        assert!(text.ends_with("\nplain \u{fffd}\n"));
+        let empty = LogEntry::new("peer", "POST /", &[], b"").text;
+        assert!(empty.ends_with("from peer ===\n"));
+    }
+
+    #[test]
+    fn request_is_acknowledged_and_sent_to_the_view() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let (sender, receiver) = async_channel::unbounded();
+        let worker = thread::spawn(move || handle(stream, &sender).unwrap());
+
+        client.write_all(b"POST / HTTP/1.1\r\nContent-Length: 7\r\n\r\n{\"x\":1}").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(receiver.try_recv().unwrap().text.contains("{\n  \"x\": 1\n}"));
+    }
 }
