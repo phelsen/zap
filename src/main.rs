@@ -2,6 +2,9 @@
 //!
 //! Listens on 127.0.0.1:35357 (the port zap() posts to); set ZAP_PORT to change it.
 
+// A release build on Windows is a GUI app: no console window opens next to it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;

@@ -47,13 +47,17 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, context),
         KeyBinding::new("shift-left", SelectLeft, context),
         KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
-        KeyBinding::new("cmd-v", Paste, context),
-        KeyBinding::new("cmd-c", Copy, context),
-        KeyBinding::new("cmd-x", Cut, context),
+        // "secondary" is cmd on macOS and ctrl on Windows and Linux.
+        KeyBinding::new("secondary-a", SelectAll, context),
+        KeyBinding::new("secondary-v", Paste, context),
+        KeyBinding::new("secondary-c", Copy, context),
+        KeyBinding::new("secondary-x", Cut, context),
         KeyBinding::new("home", Home, context),
-        KeyBinding::new("cmd-left", Home, context),
         KeyBinding::new("end", End, context),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-left", Home, context),
         KeyBinding::new("cmd-right", End, context),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, context),
     ]);

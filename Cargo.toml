@@ -9,3 +9,8 @@ async-channel = "2.5"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 unicode-segmentation = "1.14"
+
+[patch.crates-io]
+# xattr 0.2.3 (pulled in by gpui's HTTP client) uses libc::ENOATTR, which libc 0.2.191 removed on
+# Linux, so it no longer builds there. This copy uses ENODATA, the value ENOATTR stood for.
+xattr = { path = "patches/xattr" }

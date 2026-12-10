@@ -39,7 +39,12 @@ const PREVIEW_CHARS: usize = 160;
 /// At most this many matches per request are opened up by the filter; later ones stay folded,
 /// so a short, common query cannot unfold a huge body.
 const REVEAL_LIMIT: usize = 1000;
+#[cfg(target_os = "macos")]
 const MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO: &str = "DejaVu Sans Mono";
 const UI_FONT: &str = ".SystemUIFont";
 
 const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
@@ -1728,7 +1733,7 @@ pub(crate) fn run(receiver: Receiver<LogEntry>, address: String) {
     Application::new().with_assets(Assets).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         cx.bind_keys([
-            KeyBinding::new("cmd-f", FocusFilter, None),
+            KeyBinding::new("secondary-f", FocusFilter, None),
             KeyBinding::new("escape", ClearFilter, None),
         ]);
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
