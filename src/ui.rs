@@ -1,21 +1,23 @@
 //! The catchzap window: the newest request on top, each one expandable into its headers and a
 //! JSON tree. The view is a flat list of fixed-height rows rendered through `uniform_list`, so
 //! only the visible rows are laid out, and large arrays, objects and strings are paged. A filter
-//! field in the toolbar hides the requests that do not contain its text.
+//! field in the toolbar hides the requests that do not contain its text, opens the rest far
+//! enough to show their matches, and highlights every match on screen.
 
 mod text_input;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::SystemTime;
 
 use async_channel::Receiver;
 use gpui::{
     AnyElement, App, Application, AssetSource, Bounds, Context, Div, ElementId, Entity,
-    FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, Pixels, ScrollHandle,
-    SharedString, Stateful, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size, svg,
-    uniform_list,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, KeyBinding, MouseButton, Pixels,
+    ScrollHandle, SharedString, Stateful, StyledText, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb,
+    size, svg, uniform_list,
 };
 
 use crate::{Body, LogEntry};
@@ -33,6 +35,9 @@ const LONG_STRING: usize = 100;
 /// Expanded long strings are wrapped into rows of at most this many characters.
 const LINE_CHARS: usize = 100;
 const PREVIEW_CHARS: usize = 160;
+/// At most this many matches per request are opened up by the filter; later ones stay folded,
+/// so a short, common query cannot unfold a huge body.
+const REVEAL_LIMIT: usize = 1000;
 const MONO: &str = "Menlo";
 const UI_FONT: &str = ".SystemUIFont";
 
@@ -62,6 +67,7 @@ mod palette {
     pub const NUMBER: u32 = 0x0550ae;
     pub const BOOL: u32 = 0x953800;
     pub const NULL: u32 = 0x8c959f;
+    pub const MATCH: u32 = 0xffe38a;
 }
 
 /// Serves the icons from the binary, so the app needs no asset directory.
@@ -96,6 +102,9 @@ impl AssetSource for Assets {
 /// contiguous, so a container only stores their range.
 struct Tree {
     nodes: Vec<Node>,
+    /// The nodes the filter opens on top of the user's own expansions, each with how many of
+    /// its children (or lines) it must list to show its matches. Cleared with the filter.
+    revealed: HashMap<usize, usize>,
 }
 
 struct Node {
@@ -224,15 +233,182 @@ impl Tree {
             };
             node.value = value;
         }
-        Self { nodes }
+        Self { nodes, revealed: HashMap::new() }
     }
 
     fn from_text(text: String) -> Self {
         let mut root = Node::new(Key::Root);
         root.value = Value::Text(Box::new(LongText::new(text)));
         root.expanded = true;
-        Self { nodes: vec![root] }
+        Self { nodes: vec![root], revealed: HashMap::new() }
     }
+
+    /// Whether the node lists its children (or lines): opened by the user or by the filter.
+    fn is_open(&self, node: usize) -> bool {
+        self.nodes[node].expanded || self.revealed.contains_key(&node)
+    }
+
+    /// How many children (or lines) the node lists while open, in whole pages.
+    fn shown(&self, node: usize) -> usize {
+        let needed = self.revealed.get(&node).map_or(0, |needed| needed.div_ceil(PAGE) * PAGE);
+        let node = &self.nodes[node];
+        node.shown.max(needed).min(node.total())
+    }
+
+    /// Opens or closes a node as shown; the user's choice then replaces the filter's.
+    fn toggle(&mut self, node: usize) {
+        self.nodes[node].expanded = !self.is_open(node);
+        self.revealed.remove(&node);
+    }
+
+    /// Lists the next page of a node's children (or lines), or all of them.
+    fn show_more(&mut self, node: usize, all: bool) {
+        let total = self.nodes[node].total();
+        let shown = self.shown(node);
+        self.nodes[node].shown = if all { total } else { (shown + PAGE).min(total) };
+    }
+
+    /// Opens the nodes that hide matches of `filter` (lowercase); an empty filter closes them
+    /// again. Returns whether anything in the body matched.
+    fn reveal(&mut self, filter: &str) -> bool {
+        let (mut revealed, mut budget) = (HashMap::new(), REVEAL_LIMIT);
+        let found = !filter.is_empty() && reveal_node(self, 0, filter, &mut budget, &mut revealed);
+        self.revealed = revealed;
+        found
+    }
+}
+
+/// Finds the matches of `filter` in a node and below it, spending one of `budget` per match,
+/// and records in `revealed` which nodes must open and how many children each must list.
+fn reveal_node(
+    tree: &Tree,
+    node: usize,
+    filter: &str,
+    budget: &mut usize,
+    revealed: &mut HashMap<usize, usize>,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let current = &tree.nodes[node];
+    let key_match = matches!(&current.key, Key::Name(name) if contains_match(name, filter));
+    let (value_match, last) = match &current.value {
+        Value::Null => (contains_match("null", filter), None),
+        Value::Bool(b) => (contains_match(if *b { "true" } else { "false" }, filter), None),
+        Value::Number(n) => (contains_match(n, filter), None),
+        // Shown quoted, so a query may include the quotes.
+        Value::Str(s) => (
+            contains_match(s, filter)
+                || (filter.contains('"') && contains_match(&format!("\"{s}\""), filter)),
+            None,
+        ),
+        Value::Text(text) => {
+            let mut last = None;
+            for (i, line) in text.lines.iter().enumerate() {
+                if *budget == 0 {
+                    break;
+                }
+                if contains_match(&text.text[line.clone()], filter) {
+                    *budget -= 1;
+                    last = Some(i);
+                }
+            }
+            (false, last)
+        }
+        Value::Array(children) | Value::Object(children) => {
+            let mut last = None;
+            for (i, child) in children.clone().enumerate() {
+                if reveal_node(tree, child, filter, budget, revealed) {
+                    last = Some(i);
+                }
+                if *budget == 0 {
+                    break;
+                }
+            }
+            (false, last)
+        }
+    };
+    if key_match || value_match {
+        *budget = budget.saturating_sub(1);
+    }
+    if let Some(last) = last {
+        revealed.insert(node, last + 1);
+    }
+    key_match || value_match || last.is_some()
+}
+
+/// Lowercases character by character, so offsets in the result map back predictably.
+fn lowercase(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `text` contains `filter` (lowercase), ignoring case.
+fn contains_match(text: &str, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if text.is_ascii() {
+        // The common case, without allocating.
+        let filter = filter.as_bytes();
+        return text.as_bytes().windows(filter.len()).any(|w| w.eq_ignore_ascii_case(filter));
+    }
+    lowercase(text).contains(filter)
+}
+
+/// The byte ranges of `text` that match `filter` (lowercase), ignoring case: sorted and
+/// non-overlapping, on character boundaries.
+fn find_matches(text: &str, filter: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if filter.is_empty() {
+        return ranges;
+    }
+    if text.is_ascii() {
+        let (text, filter) = (text.as_bytes(), filter.as_bytes());
+        let mut i = 0;
+        while i + filter.len() <= text.len() {
+            if text[i..i + filter.len()].eq_ignore_ascii_case(filter) {
+                ranges.push(i..i + filter.len());
+                i += filter.len();
+            } else {
+                i += 1;
+            }
+        }
+        return ranges;
+    }
+    // Lowercasing can change a character's length: remember where each lowercase byte came from.
+    let mut lower = String::with_capacity(text.len());
+    let mut origin = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        for l in c.to_lowercase() {
+            lower.push(l);
+            origin.resize(lower.len(), i);
+        }
+    }
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(filter) {
+        let (start, end) = (from + at, from + at + filter.len());
+        // Cover every original character the match touches.
+        let last = origin[end - 1];
+        let last_len = text[last..].chars().next().map_or(0, char::len_utf8);
+        let range = origin[start]..last + last_len;
+        // Two matches inside one expanding character would overlap.
+        if ranges.last().is_none_or(|prev: &Range<usize>| prev.end <= range.start) {
+            ranges.push(range);
+        }
+        from = end;
+    }
+    ranges
+}
+
+/// Text with the matches of `filter` (lowercase) highlighted.
+fn highlighted(text: impl Into<SharedString>, filter: &str) -> StyledText {
+    let text = text.into();
+    let style = HighlightStyle {
+        background_color: Some(rgb(palette::MATCH).into()),
+        ..Default::default()
+    };
+    let ranges = find_matches(&text, filter);
+    StyledText::new(text).with_highlights(ranges.into_iter().map(|range| (range, style)))
 }
 
 /// Splits text at line breaks, then wraps each line to `width` characters, preferring to break
@@ -374,11 +550,14 @@ struct EntryView {
     search_text: String,
     /// Whether the entry matches the current filter.
     visible: bool,
+    /// Whether the filter opens the card, or its headers, to show matches in them.
+    revealed: bool,
+    headers_revealed: bool,
 }
 
 impl EntryView {
     fn new(entry: LogEntry) -> Self {
-        let search_text = entry.text.to_lowercase();
+        let search_text = lowercase(&entry.text);
         let mut parts = entry.request_line.split_whitespace();
         let method = parts.next().unwrap_or("?").to_owned();
         let target = parts.next().unwrap_or("").to_owned();
@@ -430,7 +609,59 @@ impl EntryView {
             headers_expanded: false,
             search_text,
             visible: true,
+            revealed: false,
+            headers_revealed: false,
         }
+    }
+
+    fn is_open(&self) -> bool {
+        self.expanded || self.revealed
+    }
+
+    fn headers_open(&self) -> bool {
+        self.headers_expanded || self.headers_revealed
+    }
+
+    // Toggles flip what is shown, and the user's choice then replaces the filter's.
+
+    fn toggle(&mut self) {
+        self.set_expanded(!self.is_open());
+    }
+
+    fn toggle_headers(&mut self) {
+        self.headers_expanded = !self.headers_open();
+        self.headers_revealed = false;
+    }
+
+    fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        self.revealed = false;
+    }
+
+    /// Shows the entry if it matches `filter` (lowercase), opened far enough to show the
+    /// matches; a hidden entry keeps nothing open for the filter.
+    fn apply_filter(&mut self, filter: &str) {
+        self.visible = self.matches(filter);
+        self.reveal(if self.visible { filter } else { "" });
+    }
+
+    /// Opens what is needed to show the matches of `filter` (lowercase) in the headers and
+    /// body; an empty filter closes it all again.
+    fn reveal(&mut self, filter: &str) {
+        let body = self.body.as_mut().is_some_and(|tree| tree.reveal(filter));
+        // The first two rows are the request line and the peer, under labels of their own.
+        let summary = [&self.method, &self.target];
+        self.headers_revealed = !filter.is_empty()
+            && self.meta.iter().enumerate().any(|(i, (name, value))| match i {
+                // The method and target are already visible in the summary.
+                0 => {
+                    contains_match(value, filter)
+                        && !summary.iter().any(|text| contains_match(text, filter))
+                }
+                1 => contains_match(value, filter),
+                _ => contains_match(name, filter) || contains_match(value, filter),
+            });
+        self.revealed = body || self.headers_revealed;
     }
 
     /// Whether the request line, peer, headers or body contain `filter`, which must already be
@@ -469,11 +700,11 @@ fn build_rows(entries: &[EntryView]) -> Vec<Row> {
         let entry_ix = index as u32;
         let row = |kind| Row { entry: entry_ix, depth: 0, kind };
         rows.push(row(RowKind::Summary));
-        if !entry.expanded {
+        if !entry.is_open() {
             continue;
         }
         rows.push(row(RowKind::MetaLabel));
-        if entry.headers_expanded {
+        if entry.headers_open() {
             rows.extend((0..entry.meta.len()).map(|i| row(RowKind::Meta(i as u32))));
         }
         if let Some(tree) = &entry.body {
@@ -491,13 +722,13 @@ fn build_rows(entries: &[EntryView]) -> Vec<Row> {
 
 fn push_children(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Vec<Row>) {
     let parent = &tree.nodes[node];
-    let shown = parent.shown.min(parent.total());
+    let shown = tree.shown(node);
     let row = |kind| Row { entry, depth, kind };
     match &parent.value {
         Value::Array(children) | Value::Object(children) => {
             for child in children.start..children.start + shown {
                 rows.push(row(RowKind::Node(child as u32)));
-                if tree.nodes[child].expanded {
+                if tree.is_open(child) {
                     push_children(tree, child, depth + 1, entry, rows);
                 }
             }
@@ -520,17 +751,18 @@ fn push_children(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Ve
 /// before the end.
 fn insert_entry(entries: &mut Vec<EntryView>, rows: &mut Vec<Row>, entry: EntryView) -> Option<usize> {
     let at = entries.partition_point(|e| e.received <= entry.received);
-    let visible = entry.visible;
+    let (visible, open) = (entry.visible, entry.is_open());
     entries.insert(at, entry);
     let summary = Row { entry: at as u32, depth: 0, kind: RowKind::Summary };
-    if at + 1 == entries.len() {
-        // The newest entry arrives collapsed and goes on top: at most one new row there.
+    if at + 1 == entries.len() && !open {
+        // The newest entry, collapsed, goes on top: at most one new row there.
         visible.then(|| {
             rows.insert(0, summary);
             0
         })
     } else {
-        // Inserting shifts the indices of the later entries, so their rows are rebuilt.
+        // Inserting shifts the indices of the later entries, and an entry the filter opened
+        // brings rows of its own: rebuild.
         *rows = build_rows(entries);
         rows.iter().position(|row| *row == summary)
     }
@@ -568,15 +800,23 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Build each entry's tree on a background thread, then update the view on GPUI's main
-        // thread. Awaiting each build in turn keeps the arrival order.
+        // Build each entry's tree, and apply the filter to it, on a background thread, then
+        // update the view on GPUI's main thread. Awaiting each build in turn keeps the arrival
+        // order.
         cx.spawn(async move |view, cx| {
             while let Ok(entry) = receiver.recv().await {
-                let entry = cx
+                let Ok(filter) = view.read_with(cx, |view, _| view.filter.clone()) else {
+                    break;
+                };
+                let filtered = cx
                     .background_executor()
-                    .spawn(async move { EntryView::new(entry) })
+                    .spawn(async move {
+                        let mut entry = EntryView::new(entry);
+                        entry.apply_filter(&filter);
+                        (entry, filter)
+                    })
                     .await;
-                if view.update(cx, |view, cx| view.push_entry(entry, cx)).is_err() {
+                if view.update(cx, |view, cx| view.push_entry(filtered, cx)).is_err() {
                     break;
                 }
             }
@@ -610,31 +850,38 @@ impl LogView {
         self.scroll.0.borrow().base_handle.clone()
     }
 
-    fn push_entry(&mut self, mut entry: EntryView, cx: &mut Context<Self>) {
-        entry.visible = entry.matches(&self.filter);
+    /// Adds an entry, given with the filter it was matched against.
+    fn push_entry(&mut self, (mut entry, filter): (EntryView, String), cx: &mut Context<Self>) {
+        // The filter may have changed while the entry was being built.
+        if filter != self.filter {
+            entry.apply_filter(&self.filter);
+        }
+        let before = self.rows.len();
         // A hidden entry adds no row, so the scroll position stays as it is.
         if let Some(row_ix) = insert_entry(&mut self.entries, &mut self.rows, entry) {
             // At the top, stay there to show it; otherwise keep the rows being read in place.
+            let added = self.rows.len() - before;
             let scroll = self.scroll_handle();
             let mut offset = scroll.offset();
             if offset.y < px(0.) && ROW_HEIGHT * row_ix < -offset.y {
-                offset.y -= ROW_HEIGHT;
+                offset.y -= ROW_HEIGHT * added;
                 scroll.set_offset(offset);
             }
         }
         cx.notify();
     }
 
-    /// Shows only the entries that contain `text`, ignoring case, and scrolls to the top.
+    /// Shows only the entries that contain `text`, ignoring case, opened far enough to show
+    /// their matches, and scrolls to the top. Clearing the filter restores what the user had open.
     fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let filter = text.to_lowercase();
+        let filter = lowercase(text);
         // A change of case alone, or an IME re-marking the same text, changes nothing.
         if filter == self.filter {
             return;
         }
         self.filter = filter;
         for entry in &mut self.entries {
-            entry.visible = entry.matches(&self.filter);
+            entry.apply_filter(&self.filter);
         }
         self.rows = build_rows(&self.entries);
         self.scroll_handle().set_offset(point(px(0.), px(0.)));
@@ -675,33 +922,34 @@ impl LogView {
 
     fn toggle_entry(&mut self, entry: usize, cx: &mut Context<Self>) {
         if let Some(entry) = self.entries.get_mut(entry) {
-            entry.expanded = !entry.expanded;
+            entry.toggle();
             self.rebuild(cx);
         }
     }
 
     fn toggle_headers(&mut self, entry: usize, cx: &mut Context<Self>) {
         if let Some(entry) = self.entries.get_mut(entry) {
-            entry.headers_expanded = !entry.headers_expanded;
+            entry.toggle_headers();
             self.rebuild(cx);
         }
     }
 
-    fn node_mut(&mut self, entry: usize, node: usize) -> Option<&mut Node> {
-        self.entries.get_mut(entry)?.body.as_mut()?.nodes.get_mut(node)
+    /// The tree of an entry, if it has a node `node`.
+    fn tree_mut(&mut self, entry: usize, node: usize) -> Option<&mut Tree> {
+        let tree = self.entries.get_mut(entry)?.body.as_mut()?;
+        (node < tree.nodes.len()).then_some(tree)
     }
 
     fn toggle_node(&mut self, entry: usize, node: usize, cx: &mut Context<Self>) {
-        if let Some(node) = self.node_mut(entry, node) {
-            node.expanded = !node.expanded;
+        if let Some(tree) = self.tree_mut(entry, node) {
+            tree.toggle(node);
             self.rebuild(cx);
         }
     }
 
     fn show_more(&mut self, entry: usize, node: usize, all: bool, cx: &mut Context<Self>) {
-        if let Some(node) = self.node_mut(entry, node) {
-            let total = node.total();
-            node.shown = if all { total } else { (node.shown + PAGE).min(total) };
+        if let Some(tree) = self.tree_mut(entry, node) {
+            tree.show_more(node, all);
             self.rebuild(cx);
         }
     }
@@ -709,7 +957,7 @@ impl LogView {
     /// Opens or closes the request cards the filter shows; nested nodes keep their state.
     fn set_all_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
         for entry in self.entries.iter_mut().filter(|entry| entry.visible) {
-            entry.expanded = expanded;
+            entry.set_expanded(expanded);
         }
         self.rebuild(cx);
     }
@@ -860,6 +1108,7 @@ impl LogView {
             .font_family(MONO)
             .text_xs();
         let depth = row.depth as usize;
+        let filter = self.filter.as_str();
         match row.kind {
             RowKind::Summary => unreachable!(),
             RowKind::MetaLabel => el
@@ -867,7 +1116,7 @@ impl LogView {
                 .hover(|s| s.bg(rgb(palette::HOVER)))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_headers(entry_ix, cx)))
                 .child(indent(1))
-                .child(chevron(entry.headers_expanded))
+                .child(chevron(entry.headers_open()))
                 .child(section_label("HEADERS"))
                 .child(badge(thousands(entry.header_count)))
                 .into_any_element(),
@@ -881,9 +1130,9 @@ impl LogView {
                                 div()
                                     .flex_none()
                                     .text_color(rgb(palette::MUTED))
-                                    .child(format!("{name}:")),
+                                    .child(highlighted(format!("{name}:"), filter)),
                             )
-                            .child(text_cell(value.clone(), palette::TEXT)),
+                            .child(text_cell(highlighted(value.clone(), filter), palette::TEXT)),
                     )
                     .into_any_element()
             }
@@ -919,16 +1168,17 @@ impl LogView {
                 let line = single_line(&text.text[text.lines[line as usize].clone()]);
                 el.child(indent(depth + 2))
                     .child(chevron_space())
-                    .child(content().child(text_cell(line.into(), color)))
+                    .child(content().child(text_cell(highlighted(line, filter), color)))
                     .into_any_element()
             }
             RowKind::More(node) => {
                 let node_ix = node as usize;
-                let Some(node) = entry.body.as_ref().map(|tree| &tree.nodes[node_ix]) else {
+                let Some(tree) = &entry.body else {
                     return el.into_any_element();
                 };
+                let node = &tree.nodes[node_ix];
                 let total = node.total();
-                let shown = node.shown.min(total);
+                let shown = tree.shown(node_ix);
                 let next = PAGE.min(total - shown);
                 let unit = if matches!(node.value, Value::Text(_)) { "lines" } else { "items" };
                 let mut buttons = content()
@@ -979,16 +1229,16 @@ impl LogView {
             div()
                 .font_family(MONO)
                 .text_color(rgb(palette::MUTED))
-                .child(entry.preview.clone())
+                .child(highlighted(entry.preview.clone(), &self.filter))
         };
         el.px_3()
             .gap_2()
-            .bg(rgb(if entry.expanded { palette::PANEL_OPEN } else { palette::PANEL }))
+            .bg(rgb(if entry.is_open() { palette::PANEL_OPEN } else { palette::PANEL }))
             .text_xs()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette::HOVER)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_entry(entry_ix, cx)))
-            .child(chevron(entry.expanded))
+            .child(chevron(entry.is_open()))
             .child(method_badge(&entry.method))
             .child(
                 div()
@@ -997,7 +1247,7 @@ impl LogView {
                     .truncate()
                     .font_family(MONO)
                     .text_color(rgb(palette::TEXT))
-                    .child(entry.target.clone()),
+                    .child(highlighted(entry.target.clone(), &self.filter)),
             )
             .child(preview.flex_1().min_w_0().truncate())
             .child(
@@ -1010,7 +1260,7 @@ impl LogView {
                 div()
                     .flex_none()
                     .text_color(rgb(palette::MUTED))
-                    .child(entry.time.clone()),
+                    .child(highlighted(entry.time.clone(), &self.filter)),
             )
     }
 
@@ -1028,6 +1278,8 @@ impl LogView {
         };
         let node = &tree.nodes[node_ix];
         let expandable = node.total() > 0;
+        let open = tree.is_open(node_ix);
+        let filter = self.filter.as_str();
 
         let mut row = content();
         match &node.key {
@@ -1045,37 +1297,37 @@ impl LogView {
                     div()
                         .flex_none()
                         .flex()
-                        .child(div().text_color(rgb(palette::KEY)).child(name.clone()))
+                        .child(div().text_color(rgb(palette::KEY)).child(highlighted(name.clone(), filter)))
                         .child(div().text_color(rgb(palette::FAINT)).child(":")),
                 )
             }
         }
         row = match &node.value {
-            Value::Null => row.child(text_cell("null".into(), palette::NULL)),
-            Value::Bool(b) => row.child(text_cell(b.to_string().into(), palette::BOOL)),
-            Value::Number(n) => row.child(text_cell(n.clone(), palette::NUMBER)),
-            Value::Str(s) => {
-                row.child(text_cell(format!("\"{}\"", single_line(s)).into(), palette::STRING))
+            Value::Null => row.child(text_cell(highlighted("null", filter), palette::NULL)),
+            Value::Bool(b) => {
+                row.child(text_cell(highlighted(b.to_string(), filter), palette::BOOL))
             }
-            Value::Text(text) if node.expanded => row.child(
-                text_cell(
-                    format!("{} · {}", node.value.describe(), count(text.lines.len(), "line", "lines"))
-                        .into(),
-                    palette::FAINT,
-                ),
-            ),
+            Value::Number(n) => row.child(text_cell(highlighted(n.clone(), filter), palette::NUMBER)),
+            Value::Str(s) => row.child(text_cell(
+                highlighted(format!("\"{}\"", single_line(s)), filter),
+                palette::STRING,
+            )),
+            Value::Text(text) if open => row.child(text_cell(
+                format!("{} · {}", node.value.describe(), count(text.lines.len(), "line", "lines")),
+                palette::FAINT,
+            )),
             Value::Text(text) => {
                 let mut out = String::new();
                 push_quoted(&mut out, &text.text, PREVIEW_CHARS);
-                row.child(text_cell(out.into(), palette::STRING))
+                row.child(text_cell(highlighted(out, filter), palette::STRING))
                     .child(badge(count(text.chars, "char", "chars")))
             }
             Value::Array(_) | Value::Object(_) if !expandable => row.child(text_cell(
-                if matches!(node.value, Value::Array(_)) { "[]" } else { "{}" }.into(),
+                if matches!(node.value, Value::Array(_)) { "[]" } else { "{}" },
                 palette::FAINT,
             )),
-            Value::Array(_) | Value::Object(_) if node.expanded => {
-                row.child(text_cell(node.value.describe().into(), palette::FAINT))
+            Value::Array(_) | Value::Object(_) if open => {
+                row.child(text_cell(node.value.describe(), palette::FAINT))
             }
             Value::Array(children) | Value::Object(children) => {
                 let unit = if matches!(node.value, Value::Array(_)) {
@@ -1085,7 +1337,7 @@ impl LogView {
                 };
                 let mut out = String::new();
                 preview(tree, node_ix, &mut out, PREVIEW_CHARS);
-                row.child(badge(unit)).child(text_cell(out.into(), palette::MUTED))
+                row.child(badge(unit)).child(text_cell(highlighted(out, filter), palette::MUTED))
             }
         };
 
@@ -1095,7 +1347,7 @@ impl LogView {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(palette::HOVER)))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_node(entry_ix, node_ix, cx)))
-                .child(chevron(node.expanded));
+                .child(chevron(open));
         } else {
             el = el.child(chevron_space());
         }
@@ -1150,7 +1402,7 @@ fn content() -> Div {
         .overflow_hidden()
 }
 
-fn text_cell(text: SharedString, color: u32) -> Div {
+fn text_cell(text: impl IntoElement, color: u32) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -1536,6 +1788,166 @@ mod tests {
         assert_eq!(rows, build_rows(&entries));
         let shown: Vec<&str> = rows.iter().map(|row| entries[row.entry as usize].preview.as_ref()).collect();
         assert_eq!(shown, vec!["3", "1"]);
+    }
+
+    fn summaries(rows: &[Row]) -> Vec<u32> {
+        rows.iter().filter(|row| row.kind == RowKind::Summary).map(|row| row.entry).collect()
+    }
+
+    #[test]
+    fn filter_opens_the_path_to_nested_matches_and_closing_restores_the_view() {
+        // The items (nodes 2 to 31) start folded, so "word" is out of sight.
+        let mut items: Vec<serde_json::Value> = (0..30).map(|i| serde_json::json!({ "n": i })).collect();
+        items[7] = serde_json::json!({ "inner": { "word": "Needle" } });
+        let mut entry = json_entry(&serde_json::json!({ "items": items }).to_string());
+        let before = build_rows(std::slice::from_ref(&entry));
+        assert_eq!(before.len(), 1);
+
+        entry.reveal("needle");
+        assert!(entry.is_open());
+        assert!(!entry.headers_open());
+        let rows = build_rows(std::slice::from_ref(&entry));
+        let tree = entry.body.as_ref().unwrap();
+        let word = tree
+            .nodes
+            .iter()
+            .position(|node| matches!(&node.key, Key::Name(name) if name.as_ref() == "word"))
+            .unwrap();
+        assert!(rows.iter().any(|row| row.kind == RowKind::Node(word as u32)));
+        // Only the path down to the match opens; other items stay folded.
+        assert!(tree.is_open(2 + 7));
+        assert!(!tree.is_open(2) && !tree.is_open(2 + 8));
+
+        entry.reveal("");
+        assert!(!entry.is_open());
+        assert!(entry.body.as_ref().unwrap().revealed.is_empty());
+        assert_eq!(build_rows(std::slice::from_ref(&entry)), before);
+    }
+
+    #[test]
+    fn filter_pages_far_enough_to_show_a_late_match() {
+        let mut values: Vec<String> = (0..250).map(|i| format!("v{i}")).collect();
+        values[230] = "needle".into();
+        let mut entry = json_entry(&serde_json::to_string(&values).unwrap());
+        entry.expanded = true;
+        assert_eq!(entry.body.as_ref().unwrap().shown(0), PAGE);
+
+        entry.reveal("needle");
+        let tree = entry.body.as_ref().unwrap();
+        assert_eq!(tree.shown(0), 250);
+        assert!(build_rows(std::slice::from_ref(&entry)).iter().any(|row| row.kind == RowKind::Node(231)));
+
+        entry.reveal("");
+        assert_eq!(entry.body.as_ref().unwrap().shown(0), PAGE);
+    }
+
+    #[test]
+    fn filter_opens_long_strings_and_headers_with_matches() {
+        let long = format!("{}needle", "word ".repeat(1000));
+        let mut entry = EntryView::new(LogEntry::new(
+            SystemTime::now(),
+            "peer",
+            "POST /zap HTTP/1.1",
+            &[("X-Trace".into(), "Abc123".into())],
+            serde_json::json!({ "s": long }).to_string().as_bytes(),
+        ));
+        entry.reveal("needle");
+        let tree = entry.body.as_ref().unwrap();
+        assert!(tree.is_open(1));
+        let Value::Text(text) = &tree.nodes[1].value else {
+            panic!("long string should be a Text node");
+        };
+        assert_eq!(tree.shown(1), text.lines.len());
+        assert!(!entry.headers_open());
+
+        entry.reveal("abc");
+        assert!(entry.is_open() && entry.headers_open());
+        // Already visible in the summary: the target does not open the headers.
+        entry.reveal("/zap");
+        assert!(!entry.is_open() && !entry.headers_open());
+    }
+
+    #[test]
+    fn toggling_what_the_filter_opened_closes_it() {
+        let mut entry = json_entry(&serde_json::json!({ "a": { "b": "needle" } }).to_string());
+        entry.body.as_mut().unwrap().nodes[1].expanded = false;
+        entry.reveal("needle");
+        let tree = entry.body.as_mut().unwrap();
+        assert!(tree.is_open(1));
+        tree.toggle(1);
+        assert!(!tree.is_open(1));
+        tree.toggle(1);
+        assert!(tree.is_open(1));
+
+        assert!(entry.is_open());
+        entry.toggle();
+        assert!(!entry.is_open());
+        entry.reveal("needle");
+        entry.set_expanded(false);
+        assert!(!entry.is_open());
+
+        let mut entry = json_entry(r#"{"x":"a","y":"needle"}"#);
+        entry.reveal("needle");
+        entry.toggle_headers();
+        assert!(entry.headers_open());
+        entry.toggle_headers();
+        assert!(!entry.headers_open());
+    }
+
+    #[test]
+    fn show_more_continues_from_what_the_filter_shows() {
+        let mut values: Vec<String> = (0..450).map(|i| format!("v{i}")).collect();
+        values[230] = "needle".into();
+        let mut entry = json_entry(&serde_json::to_string(&values).unwrap());
+        entry.reveal("needle");
+        let tree = entry.body.as_mut().unwrap();
+        assert_eq!(tree.shown(0), 300);
+        tree.show_more(0, false);
+        assert_eq!(tree.shown(0), 400);
+        // Pages the user asked for stay after the filter is cleared.
+        entry.reveal("");
+        assert_eq!(entry.body.as_ref().unwrap().shown(0), 400);
+    }
+
+    #[test]
+    fn reveal_stops_after_the_limit() {
+        let values = vec![vec!["x"]; REVEAL_LIMIT + 50];
+        let mut entry = json_entry(&serde_json::to_string(&values).unwrap());
+        entry.reveal("x");
+        let tree = entry.body.as_ref().unwrap();
+        assert_eq!(tree.revealed.get(&0), Some(&REVEAL_LIMIT));
+        assert_eq!(tree.revealed.len(), REVEAL_LIMIT + 1);
+    }
+
+    #[test]
+    fn an_opened_entry_arriving_on_top_brings_its_rows() {
+        let start = SystemTime::now();
+        let at = |secs, body: &str| {
+            let received = start + std::time::Duration::from_secs(secs);
+            let mut entry = EntryView::new(LogEntry::new(received, "peer", "POST /", &[], body.as_bytes()));
+            entry.reveal("needle");
+            entry
+        };
+        let (mut entries, mut rows) = (Vec::new(), Vec::new());
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(1, r#"{"x":1}"#)), Some(0));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(insert_entry(&mut entries, &mut rows, at(2, r#"{"y":"needle"}"#)), Some(0));
+        assert!(rows.len() > 2);
+        assert_eq!(rows, build_rows(&entries));
+        assert_eq!(summaries(&rows), vec![1, 0]);
+    }
+
+    #[test]
+    fn matches_are_found_ignoring_case_on_character_boundaries() {
+        assert_eq!(find_matches("Ada and ADA", "ada"), vec![0..3, 8..11]);
+        assert_eq!(find_matches("aaaa", "aa"), vec![0..2, 2..4]);
+        assert_eq!(find_matches("ÄBC äbc", "äb"), vec![0..3, 5..8]);
+        // "İ" lowercases to two characters; a match inside it covers the whole character.
+        assert_eq!(find_matches("xİy", "i"), vec![1..3]);
+        assert_eq!(find_matches("xİy", "i\u{307}y"), vec![1..4]);
+        assert!(find_matches("abc", "").is_empty());
+        assert!(contains_match("Grüße", "GRÜ".to_lowercase().as_str()));
+        assert!(!contains_match("abc", "abcd"));
     }
 
     #[test]
