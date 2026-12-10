@@ -2,7 +2,8 @@
 //! JSON tree. The view is a flat list of fixed-height rows rendered through `uniform_list`, so
 //! only the visible rows are laid out, and large arrays, objects and strings are paged. A filter
 //! field in the toolbar hides the requests that do not contain its text, opens the rest far
-//! enough to show their matches, and highlights every match on screen.
+//! enough to show their matches, narrows arrays to their matching items, and highlights every
+//! match on screen.
 
 mod text_input;
 
@@ -105,6 +106,17 @@ struct Tree {
     /// The nodes the filter opens on top of the user's own expansions, each with how many of
     /// its children (or lines) it must list to show its matches. Cleared with the filter.
     revealed: HashMap<usize, usize>,
+    /// The arrays with matching items, which the filter narrows to those items. Cleared with
+    /// the filter; arrays without matching items stay whole.
+    filtered: HashMap<usize, Filtered>,
+}
+
+/// The items of an array that contain matches, listed in place of all its items.
+struct Filtered {
+    /// The matching items' nodes, in order.
+    items: Vec<usize>,
+    /// False when the search reached the match limit before the array's last item.
+    complete: bool,
 }
 
 struct Node {
@@ -233,14 +245,14 @@ impl Tree {
             };
             node.value = value;
         }
-        Self { nodes, revealed: HashMap::new() }
+        Self { nodes, revealed: HashMap::new(), filtered: HashMap::new() }
     }
 
     fn from_text(text: String) -> Self {
         let mut root = Node::new(Key::Root);
         root.value = Value::Text(Box::new(LongText::new(text)));
         root.expanded = true;
-        Self { nodes: vec![root], revealed: HashMap::new() }
+        Self { nodes: vec![root], revealed: HashMap::new(), filtered: HashMap::new() }
     }
 
     /// Whether the node lists its children (or lines): opened by the user or by the filter.
@@ -255,7 +267,17 @@ impl Tree {
         node.shown.max(needed).min(node.total())
     }
 
-    /// Opens or closes a node as shown; the user's choice then replaces the filter's.
+    /// "3 of 250 items" for an array the filter narrows, otherwise "250 items".
+    fn items_label(&self, node: usize) -> String {
+        let total = count(self.nodes[node].total(), "item", "items");
+        match self.filtered.get(&node) {
+            Some(filtered) => format!("{} of {total}", thousands(filtered.items.len())),
+            None => total,
+        }
+    }
+
+    /// Opens or closes a node as shown; the user's choice then replaces the filter's. An array
+    /// the filter narrows stays narrowed.
     fn toggle(&mut self, node: usize) {
         self.nodes[node].expanded = !self.is_open(node);
         self.revealed.remove(&node);
@@ -268,24 +290,28 @@ impl Tree {
         self.nodes[node].shown = if all { total } else { (shown + PAGE).min(total) };
     }
 
-    /// Opens the nodes that hide matches of `filter` (lowercase); an empty filter closes them
-    /// again. Returns whether anything in the body matched.
+    /// Opens the nodes that hide matches of `filter` (lowercase) and narrows arrays to their
+    /// matching items; an empty filter undoes both. Returns whether anything in the body matched.
     fn reveal(&mut self, filter: &str) -> bool {
-        let (mut revealed, mut budget) = (HashMap::new(), REVEAL_LIMIT);
-        let found = !filter.is_empty() && reveal_node(self, 0, filter, &mut budget, &mut revealed);
+        let (mut revealed, mut filtered, mut budget) = (HashMap::new(), HashMap::new(), REVEAL_LIMIT);
+        let found = !filter.is_empty()
+            && reveal_node(self, 0, filter, &mut budget, &mut revealed, &mut filtered);
         self.revealed = revealed;
+        self.filtered = filtered;
         found
     }
 }
 
-/// Finds the matches of `filter` in a node and below it, spending one of `budget` per match,
-/// and records in `revealed` which nodes must open and how many children each must list.
+/// Finds the matches of `filter` in a node and below it, spending one of `budget` per match.
+/// Records in `revealed` which nodes must open and how many children each must list, and in
+/// `filtered` the matching items of each array.
 fn reveal_node(
     tree: &Tree,
     node: usize,
     filter: &str,
     budget: &mut usize,
     revealed: &mut HashMap<usize, usize>,
+    filtered: &mut HashMap<usize, Filtered>,
 ) -> bool {
     if *budget == 0 {
         return false;
@@ -316,14 +342,20 @@ fn reveal_node(
             (false, last)
         }
         Value::Array(children) | Value::Object(children) => {
-            let mut last = None;
+            let mut matched = Vec::new();
+            let mut complete = true;
             for (i, child) in children.clone().enumerate() {
-                if reveal_node(tree, child, filter, budget, revealed) {
-                    last = Some(i);
+                if reveal_node(tree, child, filter, budget, revealed, filtered) {
+                    matched.push(child);
                 }
                 if *budget == 0 {
+                    complete = i + 1 == children.len();
                     break;
                 }
+            }
+            let last = matched.last().map(|child| child - children.start);
+            if matches!(current.value, Value::Array(_)) && !matched.is_empty() {
+                filtered.insert(node, Filtered { items: matched, complete });
             }
             (false, last)
         }
@@ -688,6 +720,8 @@ enum RowKind {
     Node(u32),
     Line { node: u32, line: u32 },
     More(u32),
+    /// Ends an array the filter narrowed but could not search to the end.
+    Stopped(u32),
 }
 
 /// Flattens the expanded parts of the visible entries into rows, newest entry first.
@@ -721,16 +755,24 @@ fn build_rows(entries: &[EntryView]) -> Vec<Row> {
 }
 
 fn push_children(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Vec<Row>) {
+    let row = |kind| Row { entry, depth, kind };
+    // An array the filter narrows lists only its matching items, unpaged: the match limit
+    // bounds them.
+    if let Some(filtered) = tree.filtered.get(&node) {
+        for &child in &filtered.items {
+            push_node(tree, child, depth, entry, rows);
+        }
+        if !filtered.complete {
+            rows.push(row(RowKind::Stopped(node as u32)));
+        }
+        return;
+    }
     let parent = &tree.nodes[node];
     let shown = tree.shown(node);
-    let row = |kind| Row { entry, depth, kind };
     match &parent.value {
         Value::Array(children) | Value::Object(children) => {
             for child in children.start..children.start + shown {
-                rows.push(row(RowKind::Node(child as u32)));
-                if tree.is_open(child) {
-                    push_children(tree, child, depth + 1, entry, rows);
-                }
+                push_node(tree, child, depth, entry, rows);
             }
         }
         Value::Text(_) => rows.extend((0..shown).map(|line| {
@@ -743,6 +785,14 @@ fn push_children(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Ve
     }
     if shown < parent.total() {
         rows.push(row(RowKind::More(node as u32)));
+    }
+}
+
+/// A node's row, followed by its children's while it is open.
+fn push_node(tree: &Tree, node: usize, depth: u16, entry: u32, rows: &mut Vec<Row>) {
+    rows.push(Row { entry, depth, kind: RowKind::Node(node as u32) });
+    if tree.is_open(node) {
+        push_children(tree, node, depth + 1, entry, rows);
     }
 }
 
@@ -1136,20 +1186,31 @@ impl LogView {
                     )
                     .into_any_element()
             }
-            RowKind::BodyLabel => el
-                .child(indent(1))
-                .child(chevron_space())
-                .child(section_label("BODY"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(UI_FONT)
-                        .text_color(rgb(palette::FAINT))
-                        .child(entry.body_label.clone()),
-                )
-                .into_any_element(),
+            RowKind::BodyLabel => {
+                let label: SharedString =
+                    match entry.body.as_ref().and_then(|tree| tree.filtered.get(&0)) {
+                        Some(filtered) => format!(
+                            "{} · {} shown",
+                            entry.body_label,
+                            thousands(filtered.items.len())
+                        )
+                        .into(),
+                        None => entry.body_label.clone(),
+                    };
+                el.child(indent(1))
+                    .child(chevron_space())
+                    .child(section_label("BODY"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(UI_FONT)
+                            .text_color(rgb(palette::FAINT))
+                            .child(label),
+                    )
+                    .into_any_element()
+            }
             RowKind::Node(node) => {
                 self.render_node(el, entry_ix, entry, node as usize, depth, cx)
             }
@@ -1171,6 +1232,18 @@ impl LogView {
                     .child(content().child(text_cell(highlighted(line, filter), color)))
                     .into_any_element()
             }
+            RowKind::Stopped(_) => el
+                .child(indent(depth + 2))
+                .child(chevron_space())
+                .child(
+                    content().font_family(UI_FONT).child(
+                        div().flex_none().text_color(rgb(palette::FAINT)).child(format!(
+                            "Search stopped after {} matches; later items are hidden",
+                            thousands(REVEAL_LIMIT)
+                        )),
+                    ),
+                )
+                .into_any_element(),
             RowKind::More(node) => {
                 let node_ix = node as usize;
                 let Some(tree) = &entry.body else {
@@ -1326,12 +1399,13 @@ impl LogView {
                 if matches!(node.value, Value::Array(_)) { "[]" } else { "{}" },
                 palette::FAINT,
             )),
-            Value::Array(_) | Value::Object(_) if open => {
-                row.child(text_cell(node.value.describe(), palette::FAINT))
+            Value::Array(_) if open => {
+                row.child(text_cell(format!("array · {}", tree.items_label(node_ix)), palette::FAINT))
             }
+            Value::Object(_) if open => row.child(text_cell(node.value.describe(), palette::FAINT)),
             Value::Array(children) | Value::Object(children) => {
                 let unit = if matches!(node.value, Value::Array(_)) {
-                    count(children.len(), "item", "items")
+                    tree.items_label(node_ix)
                 } else {
                     count(children.len(), "key", "keys")
                 };
@@ -1814,31 +1888,95 @@ mod tests {
             .position(|node| matches!(&node.key, Key::Name(name) if name.as_ref() == "word"))
             .unwrap();
         assert!(rows.iter().any(|row| row.kind == RowKind::Node(word as u32)));
-        // Only the path down to the match opens; other items stay folded.
+        // The path down to the match opens, and the array lists only the matching item.
         assert!(tree.is_open(2 + 7));
-        assert!(!tree.is_open(2) && !tree.is_open(2 + 8));
+        assert!(rows.iter().any(|row| row.kind == RowKind::Node(2 + 7)));
+        assert!(!rows.iter().any(|row| matches!(row.kind, RowKind::Node(2) | RowKind::Node(10))));
+        assert_eq!(tree.items_label(1), "1 of 30 items");
 
         entry.reveal("");
         assert!(!entry.is_open());
-        assert!(entry.body.as_ref().unwrap().revealed.is_empty());
+        let tree = entry.body.as_ref().unwrap();
+        assert!(tree.revealed.is_empty() && tree.filtered.is_empty());
         assert_eq!(build_rows(std::slice::from_ref(&entry)), before);
     }
 
+    /// The kinds of the rows below an entry's BODY label.
+    fn body_kinds(entry: &EntryView) -> Vec<RowKind> {
+        let rows = build_rows(std::slice::from_ref(entry));
+        let body = rows.iter().position(|row| row.kind == RowKind::BodyLabel).unwrap();
+        kinds(&rows[body + 1..])
+    }
+
     #[test]
-    fn filter_pages_far_enough_to_show_a_late_match() {
+    fn arrays_list_only_their_matching_items_unpaged() {
         let mut values: Vec<String> = (0..250).map(|i| format!("v{i}")).collect();
         values[230] = "needle".into();
         let mut entry = json_entry(&serde_json::to_string(&values).unwrap());
         entry.expanded = true;
-        assert_eq!(entry.body.as_ref().unwrap().shown(0), PAGE);
 
         entry.reveal("needle");
+        assert_eq!(body_kinds(&entry), vec![RowKind::Node(231)]);
         let tree = entry.body.as_ref().unwrap();
-        assert_eq!(tree.shown(0), 250);
-        assert!(build_rows(std::slice::from_ref(&entry)).iter().any(|row| row.kind == RowKind::Node(231)));
+        // The item keeps its place in the array.
+        assert!(matches!(tree.nodes[231].key, Key::Index(230)));
 
         entry.reveal("");
-        assert_eq!(entry.body.as_ref().unwrap().shown(0), PAGE);
+        let rows = body_kinds(&entry);
+        assert_eq!(rows.len(), PAGE + 1);
+        assert_eq!(rows.last(), Some(&RowKind::More(0)));
+    }
+
+    #[test]
+    fn arrays_without_matching_items_stay_whole() {
+        let body = r#"[{"name":"Ada","tags":["math","poetry"]},{"name":"Bob","tags":["x"]}]"#;
+        let mut entry = json_entry(body);
+        entry.expanded = true;
+        entry.reveal("ada");
+        let tree = entry.body.as_ref().unwrap();
+        assert_eq!(tree.filtered[&0].items, vec![1]);
+        let Value::Object(ada) = &tree.nodes[1].value else {
+            panic!("item 0 should be an object");
+        };
+        let tags = ada
+            .clone()
+            .find(|&n| matches!(&tree.nodes[n].key, Key::Name(k) if k.as_ref() == "tags"))
+            .unwrap();
+        // Ada's tags hold no match: the list stays whole, and folded as it was.
+        assert!(!tree.filtered.contains_key(&tags));
+        assert!(!tree.is_open(tags));
+        assert!(tree.is_open(1));
+
+        // A key that matches leaves its array whole.
+        let mut entry = json_entry(r#"{"needles":[1,2,3]}"#);
+        entry.reveal("needle");
+        assert!(entry.body.as_ref().unwrap().filtered.is_empty());
+        assert_eq!(body_kinds(&entry).len(), 4);
+    }
+
+    #[test]
+    fn nested_arrays_are_narrowed_too() {
+        let mut entry = json_entry(r#"[["a1","b1"],["b2"]]"#);
+        entry.reveal("a1");
+        let tree = entry.body.as_ref().unwrap();
+        assert_eq!(tree.filtered[&0].items, vec![1]);
+        let inner = &tree.filtered[&1];
+        assert_eq!(inner.items.len(), 1);
+        assert!(matches!(&tree.nodes[inner.items[0]].value, Value::Str(s) if s.as_ref() == "a1"));
+        assert_eq!(body_kinds(&entry), vec![RowKind::Node(1), RowKind::Node(inner.items[0] as u32)]);
+    }
+
+    #[test]
+    fn a_narrowed_array_stays_narrowed_when_toggled() {
+        let mut entry = json_entry(r#"{"list":[{"v":"x"},{"v":"needle"},{"v":"y"}]}"#);
+        entry.reveal("needle");
+        let narrowed = body_kinds(&entry);
+        let tree = entry.body.as_mut().unwrap();
+        tree.toggle(1);
+        assert!(!tree.is_open(1));
+        tree.toggle(1);
+        assert_eq!(body_kinds(&entry), narrowed);
+        assert!(!narrowed.iter().any(|kind| matches!(kind, RowKind::More(_))));
     }
 
     #[test]
@@ -1896,9 +2034,12 @@ mod tests {
 
     #[test]
     fn show_more_continues_from_what_the_filter_shows() {
-        let mut values: Vec<String> = (0..450).map(|i| format!("v{i}")).collect();
-        values[230] = "needle".into();
-        let mut entry = json_entry(&serde_json::to_string(&values).unwrap());
+        // Objects are not narrowed, only paged far enough.
+        let mut map = serde_json::Map::new();
+        for i in 0..450 {
+            map.insert(format!("k{i:03}"), (if i == 230 { "needle" } else { "v" }).into());
+        }
+        let mut entry = json_entry(&serde_json::Value::Object(map).to_string());
         entry.reveal("needle");
         let tree = entry.body.as_mut().unwrap();
         assert_eq!(tree.shown(0), 300);
@@ -1917,6 +2058,11 @@ mod tests {
         let tree = entry.body.as_ref().unwrap();
         assert_eq!(tree.revealed.get(&0), Some(&REVEAL_LIMIT));
         assert_eq!(tree.revealed.len(), REVEAL_LIMIT + 1);
+        let root = &tree.filtered[&0];
+        assert_eq!(root.items.len(), REVEAL_LIMIT);
+        assert!(!root.complete);
+        entry.expanded = true;
+        assert_eq!(body_kinds(&entry).last(), Some(&RowKind::Stopped(0)));
     }
 
     #[test]
